@@ -440,8 +440,7 @@ ${buildSelectSQL(p,sourceTableEventPageChangeName)}
            AND name = '${p.mode}'
            AND source_table = '${quotedTableName(p.source_table_event_page_change)}'
            AND tags.wiki_id = '${p.all_wiki_id}'
-           AND tags.project = '${sourceTableEventPageChangeName}_slo'
-           AND partition_ts <= to_timestamp('${p.execution_date}')"""
+           AND tags.project = '${sourceTableEventPageChangeName}_slo'"""
 
     val metricsQuery =
       s"""SELECT count(distinct partition_ts) AS metrics_count
@@ -449,8 +448,7 @@ ${buildSelectSQL(p,sourceTableEventPageChangeName)}
          WHERE name = '${p.mode}'
            AND source_table = '${quotedTableName(p.source_table_event_page_change)}'
            AND tags.wiki_id = '${p.all_wiki_id}'
-           AND tags.project = '${sourceTableEventPageChangeName}_slo'
-           AND partition_ts <= to_timestamp('${p.execution_date}')"""
+           AND tags.project = '${sourceTableEventPageChangeName}_slo'"""
 
     val alertsValue  = spark.sql(alertsQuery).collect().headOption.map(_.getAs[Long]("alert_count")).getOrElse(0L)
     val metricsValue = spark.sql(metricsQuery).collect().headOption.map(_.getAs[Long]("metrics_count")).getOrElse(0L)
