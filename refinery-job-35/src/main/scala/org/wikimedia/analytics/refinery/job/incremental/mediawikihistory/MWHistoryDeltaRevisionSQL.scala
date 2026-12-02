@@ -1,6 +1,6 @@
 package org.wikimedia.analytics.refinery.job.incremental.mediawikihistory
 
-import org.wikimedia.analytics.refinery.job.incremental.mediawikihistory.MWHistoryDeltaWriter.{Params, withoutImplicitGroups}
+import org.wikimedia.analytics.refinery.job.incremental.mediawikihistory.MWHistoryDeltaWriter.{Params, isWikiInMediawikiHistory, withoutImplicitGroups}
 
 object MWHistoryDeltaRevisionSQL {
 
@@ -21,8 +21,11 @@ object MWHistoryDeltaRevisionSQL {
   -- (2) registration_dt: present in revision.editor.registration_dt.
   -- (3) rev_sha1: use revision.rev_sha1 (all-slots sha1, matches wmf.mediawiki_history).
   -- (4) byte diff: prior_state.revision.rev_size carries parent size — no join needed.
-  --     Page creates have prior_state.revision, but rev_size is NULL, so the diff is NULL.
-  --     Moves carry rev_size, so the diff is 0. This agrees with wmf.mediawiki_history.
+  --     A revision without a parent (a page create) has a diff equal to its own size,
+  --     the same as wmf.mediawiki_history. Moves carry rev_size, so the diff is 0.
+  -- (4b) hidden text: wmf.mediawiki_history reads sanitized replicas, which have no size
+  --     and no sha1 for a revision with hidden text. Write NULL for both, and NULL for the
+  --     diff when this revision or its parent has hidden text. See T425734.
   -- (5) bot-by-group: revision.editor.groups is present in the event.
   -- (6) revision_tags: not present in the event schema — written as NULL.
   -- (7) page_title: the event carries the prefixed title. wmf.mediawiki_history stores the
@@ -54,10 +57,18 @@ object MWHistoryDeltaRevisionSQL {
     revision.rev_id                                                 AS revision_id,
     revision.rev_parent_id                                          AS revision_parent_id,
     revision.is_minor_edit                                          AS revision_minor_edit,
-    CAST(revision.rev_size AS BIGINT)                               AS revision_text_bytes,
-    CAST(revision.rev_size AS BIGINT)
-      - CAST(prior_state.revision.rev_size AS BIGINT)               AS revision_text_bytes_diff,
-    revision.rev_sha1                                               AS revision_text_sha1,
+    CASE WHEN revision.is_content_visible
+         THEN CAST(revision.rev_size AS BIGINT) END                 AS revision_text_bytes,
+    -- Three branches: no diff when the text of the revision or of its parent is hidden,
+    -- the size for a page create, and the size change for every other revision.
+    CASE WHEN NOT revision.is_content_visible
+           OR prior_state.revision.is_content_visible = FALSE  THEN CAST(NULL AS BIGINT)
+         WHEN COALESCE(revision.rev_parent_id, 0) = 0          THEN CAST(revision.rev_size AS BIGINT)
+         ELSE CAST(revision.rev_size AS BIGINT)
+                - CAST(prior_state.revision.rev_size AS BIGINT)
+    END                                                             AS revision_text_bytes_diff,
+    CASE WHEN revision.is_content_visible
+         THEN revision.rev_sha1 END                                 AS revision_text_sha1,
     CAST(NULL AS ARRAY<STRING>)                                     AS revision_tags,
     -- wmf.mediawiki_history writes an empty array when all parts stay visible. Write the
     -- same value, not NULL, so a consumer gets one type from both sources. See T425734.
@@ -84,6 +95,7 @@ object MWHistoryDeltaRevisionSQL {
     -- The null revision has the sha1 of its parent. The no-op rule in sha1_ranked keeps
     -- it out of revert detection, the same way the monthly does. See T425734.
     AND page_change_kind IN ('create', 'edit', 'move')
+    AND ${isWikiInMediawikiHistory()}
 ),
 
 deduplicated AS (
@@ -439,17 +451,18 @@ incoming AS (
     -- M2 will update to TRUE if a reverter arrives later. Late revisions (rev_dt < today)
     -- keep NULL: a reverter may already be in the target from a prior day and M2 won't
     -- catch it; the monthly snapshot merge provides the correct value.
-    -- NULL-sha1 rows are excluded from revert detection entirely; keep NULL for them.
+    -- NULL-sha1 rows (hidden text) are excluded from revert detection. wmf.mediawiki_history
+    -- excludes them too and writes FALSE, so write FALSE. See T425734.
     CASE WHEN ra.revision_is_identity_reverted IS TRUE THEN TRUE
-         WHEN e.event_timestamp >= TIMESTAMP '${p.year}-${paddedMonth}-${paddedDay} 00:00:00'
-          AND e.revision_text_sha1 IS NOT NULL THEN FALSE
+         WHEN e.revision_text_sha1 IS NULL THEN FALSE
+         WHEN e.event_timestamp >= TIMESTAMP '${p.year}-${paddedMonth}-${paddedDay} 00:00:00' THEN FALSE
          ELSE NULL
     END                                                               AS revision_is_identity_reverted,
     ra.revision_first_identity_reverting_revision_id,
     ra.revision_seconds_to_identity_revert,
     CASE WHEN ra.revision_is_identity_revert IS TRUE THEN TRUE
-         WHEN e.event_timestamp >= TIMESTAMP '${p.year}-${paddedMonth}-${paddedDay} 00:00:00'
-          AND e.revision_text_sha1 IS NOT NULL THEN FALSE
+         WHEN e.revision_text_sha1 IS NULL THEN FALSE
+         WHEN e.event_timestamp >= TIMESTAMP '${p.year}-${paddedMonth}-${paddedDay} 00:00:00' THEN FALSE
          ELSE NULL
     END                                                                AS revision_is_identity_revert,
     FALSE                                                              AS revision_is_deleted_by_page_deletion,
@@ -719,6 +732,9 @@ WHEN MATCHED THEN
               )
          ELSE CAST(array() AS ARRAY<STRING>)
     END AS revision_deleted_parts,
+    visibility.text AS is_text_visible,
+    CAST(rev_len AS BIGINT) AS rev_len,
+    rev_sha1,
     meta.dt AS meta_dt
   FROM (
     SELECT *,
@@ -734,19 +750,102 @@ WHEN MATCHED THEN
   WHERE rn = 1
 )"""
 
-    def buildRevisionVisibilityMergeSQL(p: Params): String =
+    /**
+     * Returns the CTE chain for MERGE 4: latest_visibility plus the new size, sha1 and diff.
+     * Tests append "SELECT * FROM visibility_updates" to verify the logic without Iceberg.
+     */
+    def buildVisibilityUpdatesSQL(p: Params): String =
         buildRevisionVisibilitySQL(p) +
+            s""",
+
+visibility_updates AS (
+  -- wmf.mediawiki_history has no size and no sha1 for a revision with hidden text, and no
+  -- diff when the revision or its parent has hidden text. Apply the same rule when the
+  -- visibility changes. The event carries the size and the sha1, so a restore can write
+  -- them again. The parent size comes from the target. See T425734.
+  SELECT
+    v.wiki_id,
+    v.revision_id,
+    v.revision_deleted_parts,
+    v.meta_dt,
+    CASE WHEN v.is_text_visible THEN COALESCE(v.rev_len, r.revision_text_bytes) END
+                                                       AS revision_text_bytes,
+    CASE WHEN v.is_text_visible THEN COALESCE(v.rev_sha1, r.revision_text_sha1) END
+                                                       AS revision_text_sha1,
+    CASE WHEN NOT v.is_text_visible                     THEN CAST(NULL AS BIGINT)
+         WHEN COALESCE(r.revision_parent_id, 0) = 0     THEN COALESCE(v.rev_len, r.revision_text_bytes)
+         ELSE COALESCE(v.rev_len, r.revision_text_bytes) - parent.revision_text_bytes
+    END                                                AS revision_text_bytes_diff
+  FROM latest_visibility v
+  JOIN ${p.ref} r
+    ON  r.wiki_id     = v.wiki_id
+    AND r.revision_id = v.revision_id
+  LEFT JOIN ${p.ref} parent
+    ON  parent.wiki_id     = r.wiki_id
+    AND parent.revision_id = r.revision_parent_id
+)"""
+
+    def buildRevisionVisibilityMergeSQL(p: Params): String =
+        buildVisibilityUpdatesSQL(p) +
             s"""
 
 -- latest_visibility is ~50 bytes/row; p95 daily volume is ~2,700 rows (~130 KB),
 -- well under Spark's 10 MB autoBroadcastJoinThreshold — Spark broadcasts it automatically.
 MERGE INTO ${p.ref} t
-USING latest_visibility s
+USING visibility_updates s
 ON  t.wiki_id     = s.wiki_id
 AND t.revision_id = s.revision_id
 WHEN MATCHED THEN
   UPDATE SET
-    t.revision_deleted_parts = s.revision_deleted_parts,
+    t.revision_deleted_parts   = s.revision_deleted_parts,
+    t.revision_text_bytes      = s.revision_text_bytes,
+    t.revision_text_sha1       = s.revision_text_sha1,
+    t.revision_text_bytes_diff = s.revision_text_bytes_diff,
+    t.control_map = map_concat(COALESCE(t.control_map, map()), map('visibility_update_dt', date_format(s.meta_dt, "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"))),
+    t.row_update_dt = GREATEST(t.row_update_dt, TIMESTAMP '${p.rowUpdateDt}')"""
+
+    /**
+     * Returns the CTE chain for MERGE 4b: the diff of each child of a revision whose
+     * visibility changed today. Runs after MERGE 4, so the target holds the new size of the
+     * parent and, when the child changed too, of the child.
+     * Tests append "SELECT * FROM child_diff_updates" to verify the logic without Iceberg.
+     */
+    def buildChildDiffSQL(p: Params): String =
+        buildRevisionVisibilitySQL(p) +
+            s""",
+
+child_diff_updates AS (
+  -- The diff is NULL when the child or the parent has no size, the same as
+  -- wmf.mediawiki_history. See T425734.
+  -- Keep only the children whose diff changes. A copy-on-write MERGE rewrites each
+  -- file that has a row that matches the ON condition, also when no row changes.
+  SELECT
+    child.wiki_id,
+    child.revision_id,
+    child.revision_text_bytes - parent.revision_text_bytes AS revision_text_bytes_diff,
+    v.meta_dt
+  FROM latest_visibility v
+  JOIN ${p.ref} parent
+    ON  parent.wiki_id     = v.wiki_id
+    AND parent.revision_id = v.revision_id
+  JOIN ${p.ref} child
+    ON  child.wiki_id            = v.wiki_id
+    AND child.revision_parent_id = v.revision_id
+  WHERE NOT (child.revision_text_bytes_diff
+             <=> child.revision_text_bytes - parent.revision_text_bytes)
+)"""
+
+    def buildChildDiffMergeSQL(p: Params): String =
+        buildChildDiffSQL(p) +
+            s"""
+
+MERGE INTO ${p.ref} t
+USING child_diff_updates s
+ON  t.wiki_id     = s.wiki_id
+AND t.revision_id = s.revision_id
+WHEN MATCHED THEN
+  UPDATE SET
+    t.revision_text_bytes_diff = s.revision_text_bytes_diff,
     t.control_map = map_concat(COALESCE(t.control_map, map()), map('visibility_update_dt', date_format(s.meta_dt, "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"))),
     t.row_update_dt = GREATEST(t.row_update_dt, TIMESTAMP '${p.rowUpdateDt}')"""
 

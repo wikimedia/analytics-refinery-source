@@ -186,8 +186,9 @@ class MWHistoryControlMapFormatTest extends FlatSpec with Matchers with BeforeAn
            ) AS revision,
            named_struct(
              'revision', named_struct(
-               'rev_size', t.prior_rev_size,
-               'rev_sha1', CAST(NULL AS STRING)
+               'rev_size',           t.prior_rev_size,
+               'rev_sha1',           CAST(NULL AS STRING),
+               'is_content_visible', true
              )
            ) AS prior_state,
            named_struct(

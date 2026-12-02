@@ -110,8 +110,9 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
             ) AS revision,
             named_struct(
               'revision', named_struct(
-                'rev_size', t.prior_rev_size,
-                'rev_sha1', CAST(NULL AS STRING)
+                'rev_size',           t.prior_rev_size,
+                'rev_sha1',           CAST(NULL AS STRING),
+                'is_content_visible', true
               )
             ) AS prior_state,
             named_struct(
@@ -145,24 +146,50 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
     )
 
   /**
-   * Registers synthetic revision_visibility_change source rows.
+   * Registers synthetic revision_visibility_change source rows, with no rev_len or rev_sha1.
    * Columns: wiki_id (mapped to `database`), rev_id, text_visible, user_visible, comment_visible, meta_dt
    */
-  def registerVisibilityWith(rows: String): Unit =
+  def registerVisibilityWith(rows: String): Unit = {
     spark.sql(
-      s"""CREATE OR REPLACE TEMP VIEW test_visibility AS
-          SELECT
-            t.wiki_id AS database,
-            t.rev_id  AS rev_id,
-            named_struct(
-              'text',    t.text_visible,
-              'user',    t.user_visible,
-              'comment', t.comment_visible
-            ) AS visibility,
-            named_struct('dt', t.meta_dt) AS meta,
-            2024 AS year, 1 AS month, 15 AS day
+      s"""CREATE OR REPLACE TEMP VIEW test_visibility_values AS
+          SELECT t.*, CAST(NULL AS BIGINT) AS rev_len, CAST(NULL AS STRING) AS rev_sha1
           FROM (SELECT * FROM VALUES $rows)
             AS t(wiki_id, rev_id, text_visible, user_visible, comment_visible, meta_dt)"""
+    )
+    registerVisibilityView()
+  }
+
+  /**
+   * Registers synthetic revision_visibility_change source rows.
+   * Columns: wiki_id (mapped to `database`), rev_id, text_visible, user_visible, comment_visible,
+   *   meta_dt, rev_len, rev_sha1
+   */
+  def registerVisibilityWithContent(rows: String): Unit = {
+    spark.sql(
+      s"""CREATE OR REPLACE TEMP VIEW test_visibility_values AS
+          SELECT * FROM VALUES $rows
+            AS t(wiki_id, rev_id, text_visible, user_visible, comment_visible, meta_dt, rev_len, rev_sha1)"""
+    )
+    registerVisibilityView()
+  }
+
+  /** Wraps test_visibility_values in the nested layout of revision_visibility_change. */
+  private def registerVisibilityView(): Unit =
+    spark.sql(
+      """CREATE OR REPLACE TEMP VIEW test_visibility AS
+         SELECT
+           t.wiki_id  AS database,
+           t.rev_id   AS rev_id,
+           named_struct(
+             'text',    t.text_visible,
+             'user',    t.user_visible,
+             'comment', t.comment_visible
+           ) AS visibility,
+           t.rev_len  AS rev_len,
+           t.rev_sha1 AS rev_sha1,
+           named_struct('dt', t.meta_dt) AS meta,
+           2024 AS year, 1 AS month, 15 AS day
+         FROM test_visibility_values t"""
     )
 
   /**
@@ -385,7 +412,7 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
     revisionIncoming().collect()(0).getAs[Long]("revision_text_bytes_diff") shouldEqual 200L  // 700 - 500
   }
 
-  it should "set byte diff to null for page creates where prior_state has no rev_size" in {
+  it should "set byte diff to the revision size for page creates (no parent)" in {
     registerEmptyTarget()
     registerNamespaces()
     registerSourceWith(
@@ -394,7 +421,8 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
           0, 1L, 'A', '2024-01-15T10:00:01Z')"""
     )
 
-    revisionIncoming().collect()(0).getAs[java.lang.Long]("revision_text_bytes_diff") shouldBe null
+    // wmf.mediawiki_history sets the diff of a revision without a parent to its size. See T425734.
+    revisionIncoming().collect()(0).getAs[Long]("revision_text_bytes_diff") shouldEqual 300L
   }
 
   // ---- Page-import / old rev_dt filter ----
@@ -921,11 +949,12 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
       """('enwiki', 'edit', 100L, 99L, '2024-01-15T10:00:00Z', 500, CAST(NULL AS STRING), CAST(NULL AS BIGINT), 1L, CAST(NULL AS BIGINT), 'Alice', false, array(), CAST(NULL AS STRING), CAST(NULL AS BIGINT), 0, 1L, 'A', '2024-01-15T10:00:01Z')"""
     )
 
-    // Seed R99 not back-patched, incoming R100 not flagged.
+    // Seed R99 not back-patched, incoming R100 not flagged. wmf.mediawiki_history writes
+    // FALSE for a revision without sha1, so the flags are FALSE, not NULL. See T425734.
     backPatch().count() shouldEqual 0
     val row = revisionIncoming().collect()(0)
-    row.getAs[java.lang.Boolean]("revision_is_identity_reverted") shouldBe null
-    row.getAs[java.lang.Boolean]("revision_is_identity_revert")   shouldBe null
+    row.getAs[java.lang.Boolean]("revision_is_identity_reverted") shouldEqual false
+    row.getAs[java.lang.Boolean]("revision_is_identity_revert")   shouldEqual false
   }
 
   it should "not flag a rank>=3 sha-series row as a revert when parent is the immediately prior same-sha row (Joseph's #12 no-op chain)" in {
@@ -1275,7 +1304,8 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
              )
            ) AS revision,
            named_struct(
-             'revision', named_struct('rev_size', 400L, 'rev_sha1', CAST(NULL AS STRING))
+             'revision', named_struct('rev_size', 400L, 'rev_sha1', CAST(NULL AS STRING),
+                                      'is_content_visible', true)
            ) AS prior_state,
            named_struct('page_id', 1L, 'page_title', 'A', 'namespace_id', 0) AS page,
            named_struct('dt', '2024-01-15T10:00:01Z') AS meta,
@@ -1358,7 +1388,8 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
     row.getAs[Long]("revision_id")              shouldEqual 101L
     // A null revision keeps the size of its parent, so the diff is 0.
     row.getAs[Long]("revision_text_bytes_diff") shouldEqual 0L
-    // MWH stores the post-move title. See MWHistoryDeltaPageSQL note (3) and T425734.
+    // The null revision gets the post-move title. MWH does this too, except when the move log
+    // entry is written in a later second; that case is an MWH bug. See T425734.
     row.getAs[String]("page_title_historical")  shouldEqual "New_Title"
   }
 
@@ -1393,6 +1424,248 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
 
     revisionIncoming().collect()(0)
       .getAs[Seq[String]]("revision_deleted_parts") shouldEqual Seq.empty[String]
+  }
+
+  // ---- T425734 second alignment: snapshot 2026-10 ----
+
+  /** Applies withoutImplicitGroups to one (wiki_id, groups) pair. */
+  def groupsWithoutImplicit(wikiId: String, groups: String): Seq[String] =
+    spark.sql(
+      s"""SELECT ${MWHistoryDeltaWriter.withoutImplicitGroups("groups")} AS kept_groups
+          FROM VALUES ('$wikiId', $groups) AS t(wiki_id, groups)"""
+    ).collect()(0).getAs[Seq[String]]("kept_groups")
+
+  "MWHistoryDeltaWriter per-wiki implicit groups" should
+    "remove a group on the wiki that makes it implicit" in {
+    groupsWithoutImplicit("frwiki", "array('autopatrolled', 'sysop')")           shouldEqual Seq("sysop")
+    groupsWithoutImplicit("cswiki", "array('extendedconfirmed', 'user')")        shouldEqual Seq.empty[String]
+    groupsWithoutImplicit("ruwikiversity", "array('patroller', 'autoconfirmed')") shouldEqual Seq.empty[String]
+  }
+
+  it should "keep the same group on a wiki where it is explicit" in {
+    groupsWithoutImplicit("enwiki", "array('autopatrolled', 'extendedconfirmed', 'user')") should
+      contain theSameElementsAs Seq("autopatrolled", "extendedconfirmed")
+  }
+
+  "MWHistoryDeltaWriter test wikis" should "produce no revision rows for a test wiki" in {
+    registerEmptyTarget()
+    registerNamespaces()
+    // Give testwiki a namespace, so only the test-wiki filter can drop the row.
+    spark.sql(
+      """CREATE OR REPLACE TEMP VIEW test_namespaces AS
+         SELECT 'enwiki' AS dbname, 0 AS namespace, 1 AS namespace_is_content, '2024-12' AS snapshot
+         UNION ALL
+         SELECT 'testwiki', 0, 1, '2024-12'"""
+    )
+    registerSourceWith(
+      """('testwiki', 'edit', 101L, 100L, '2024-01-15T10:00:00Z', 500, 'sha-A',
+          400L, 42L, 999L, 'Alice', false, array(), '2000-01-01T00:00:00Z', 7L,
+          0, 1L, 'Main_Page', '2024-01-15T10:00:01Z'),
+         ('enwiki', 'edit', 201L, 200L, '2024-01-15T10:00:00Z', 500, 'sha-B',
+          400L, 42L, 999L, 'Alice', false, array(), '2000-01-01T00:00:00Z', 7L,
+          0, 2L, 'Main_Page', '2024-01-15T10:00:01Z')"""
+    )
+
+    revisionIncoming().collect().map(_.getAs[String]("wiki_id")) shouldEqual Array("enwiki")
+  }
+
+  it should "produce no user rows for a test wiki" in {
+    registerUserEventWith(
+      """('testwikidatawiki', 'create', '2024-01-15T10:00:00Z', 'uuid-U1', '2024-01-15T10:00:01Z',
+          false,
+          42L, 99L, 'Alice', false, 7L, array(), '2020-01-01T00:00:00Z',
+          CAST(NULL AS BIGINT), CAST(NULL AS STRING), CAST(NULL AS ARRAY<STRING>), false,
+          42L, 99L, 'Alice', false, '2020-01-01T00:00:00Z', array())"""
+    )
+
+    userIncoming().count() shouldEqual 0
+  }
+
+  it should "list the four test wikis in the predicate" in {
+    MWHistoryDeltaWriter.isWikiInMediawikiHistory() shouldEqual
+      "wiki_id NOT IN ('test2wiki', 'testcommonswiki', 'testwiki', 'testwikidatawiki')"
+  }
+
+  /**
+   * Registers one page_change edit with the given text visibility for the revision and
+   * for its parent (prior_state.revision).
+   */
+  def registerEditWithTextVisibility(contentVisible: Boolean, priorContentVisible: Boolean): Unit =
+    spark.sql(
+      s"""CREATE OR REPLACE TEMP VIEW test_source AS
+          SELECT
+            'enwiki'  AS wiki_id,
+            'edit'    AS page_change_kind,
+            named_struct(
+              'rev_id', 101L, 'rev_parent_id', 100L,
+              'rev_dt', '2024-01-15T10:00:00Z',
+              'rev_size', 500, 'rev_sha1', 'sha-A',
+              'is_minor_edit',      false,
+              'is_content_visible', $contentVisible,
+              'is_editor_visible',  true,
+              'is_comment_visible', true,
+              'tags', array(),
+              'editor', named_struct(
+                'user_id', 1L, 'user_central_id', CAST(NULL AS BIGINT),
+                'user_text', 'Alice', 'is_temp', false,
+                'groups', array(), 'registration_dt', CAST(NULL AS STRING),
+                'edit_count', CAST(NULL AS BIGINT)
+              )
+            ) AS revision,
+            named_struct(
+              'revision', named_struct('rev_size', 400L, 'rev_sha1', CAST(NULL AS STRING),
+                                       'is_content_visible', $priorContentVisible)
+            ) AS prior_state,
+            named_struct('page_id', 1L, 'page_title', 'A', 'namespace_id', 0) AS page,
+            named_struct('dt', '2024-01-15T10:00:01Z') AS meta,
+            2024 AS year, 1 AS month, 15 AS day"""
+    )
+
+  "MWHistoryDeltaWriter hidden text" should
+    "write NULL size, sha1 and diff, and FALSE revert flags, for a revision with hidden text" in {
+    registerEmptyTarget()
+    registerNamespaces()
+    registerEditWithTextVisibility(contentVisible = false, priorContentVisible = true)
+
+    val row = revisionIncoming().collect()(0)
+    row.getAs[java.lang.Long]("revision_text_bytes")         shouldBe null
+    row.getAs[java.lang.Long]("revision_text_bytes_diff")    shouldBe null
+    row.getAs[String]("revision_text_sha1")                  shouldBe null
+    row.getAs[Seq[String]]("revision_deleted_parts")         shouldEqual Seq("text")
+    row.getAs[java.lang.Boolean]("revision_is_identity_reverted") shouldEqual false
+    row.getAs[java.lang.Boolean]("revision_is_identity_revert")   shouldEqual false
+  }
+
+  it should "write a NULL diff but keep size and sha1 when only the parent has hidden text" in {
+    registerEmptyTarget()
+    registerNamespaces()
+    registerEditWithTextVisibility(contentVisible = true, priorContentVisible = false)
+
+    val row = revisionIncoming().collect()(0)
+    row.getAs[Long]("revision_text_bytes")                shouldEqual 500L
+    row.getAs[String]("revision_text_sha1")               shouldEqual "sha-A"
+    row.getAs[java.lang.Long]("revision_text_bytes_diff") shouldBe null
+  }
+
+  /**
+   * Target rows for the visibility tests: page 1 holds revisions 100 (parent), 101 and
+   * 102 (child of 101). Columns: revision_id, revision_parent_id, revision_text_bytes,
+   * revision_text_sha1, revision_text_bytes_diff.
+   */
+  def registerVisibilityTarget(rows: String): Unit =
+    spark.sql(
+      s"""CREATE OR REPLACE TEMP VIEW test_target AS
+          SELECT 'enwiki' AS wiki_id, t.*
+          FROM VALUES $rows
+            AS t(revision_id, revision_parent_id, revision_text_bytes, revision_text_sha1,
+                 revision_text_bytes_diff)"""
+    )
+
+  def visibilityUpdates() =
+    spark.sql(MWHistoryDeltaRevisionSQL.buildVisibilityUpdatesSQL(params) + "\nSELECT * FROM visibility_updates")
+  def childDiffUpdates() =
+    spark.sql(MWHistoryDeltaRevisionSQL.buildChildDiffSQL(params) + "\nSELECT * FROM child_diff_updates")
+
+  it should "set size, sha1 and diff to NULL when a visibility change hides the text" in {
+    registerVisibilityTarget(
+      """(100L, 0L,   400L, 'sha-P', 400L),
+         (101L, 100L, 500L, 'sha-A', 100L)"""
+    )
+    registerVisibilityWithContent(
+      """('enwiki', 101L, false, true, true, '2024-01-15T10:00:00Z', 500L, 'sha-A')"""
+    )
+
+    val row = visibilityUpdates().collect()(0)
+    row.getAs[Long]("revision_id")                        shouldEqual 101L
+    row.getAs[java.lang.Long]("revision_text_bytes")      shouldBe null
+    row.getAs[String]("revision_text_sha1")               shouldBe null
+    row.getAs[java.lang.Long]("revision_text_bytes_diff") shouldBe null
+    row.getAs[Seq[String]]("revision_deleted_parts")      shouldEqual Seq("text")
+  }
+
+  it should "restore size and sha1 from the event, and the diff from the parent, when the text is shown again" in {
+    registerVisibilityTarget(
+      """(100L, 0L,   400L,                 'sha-P',              400L),
+         (101L, 100L, CAST(NULL AS BIGINT), CAST(NULL AS STRING), CAST(NULL AS BIGINT))"""
+    )
+    registerVisibilityWithContent(
+      """('enwiki', 101L, true, true, true, '2024-01-15T10:00:00Z', 500L, 'sha-A')"""
+    )
+
+    val row = visibilityUpdates().collect()(0)
+    row.getAs[Long]("revision_text_bytes")      shouldEqual 500L
+    row.getAs[String]("revision_text_sha1")     shouldEqual "sha-A"
+    row.getAs[Long]("revision_text_bytes_diff") shouldEqual 100L  // 500 - 400
+  }
+
+  it should "keep size and sha1 from the target when the event has none and the text stays visible" in {
+    registerVisibilityTarget(
+      """(100L, 0L,   400L, 'sha-P', 400L),
+         (101L, 100L, 500L, 'sha-A', 100L)"""
+    )
+    // Only the comment is hidden.
+    registerVisibilityWith(
+      """('enwiki', 101L, true, true, false, '2024-01-15T10:00:00Z')"""
+    )
+
+    val row = visibilityUpdates().collect()(0)
+    row.getAs[Long]("revision_text_bytes")      shouldEqual 500L
+    row.getAs[String]("revision_text_sha1")     shouldEqual "sha-A"
+    row.getAs[Long]("revision_text_bytes_diff") shouldEqual 100L
+    row.getAs[Seq[String]]("revision_deleted_parts") shouldEqual Seq("comment")
+  }
+
+  it should "set the diff of a page create to its size when the text is shown again" in {
+    registerVisibilityTarget(
+      """(100L, 0L, CAST(NULL AS BIGINT), CAST(NULL AS STRING), CAST(NULL AS BIGINT))"""
+    )
+    registerVisibilityWithContent(
+      """('enwiki', 100L, true, true, true, '2024-01-15T10:00:00Z', 400L, 'sha-P')"""
+    )
+
+    visibilityUpdates().collect()(0).getAs[Long]("revision_text_bytes_diff") shouldEqual 400L
+  }
+
+  it should "set the diff of the child to NULL when the parent text is hidden" in {
+    // State after MERGE 4: the size of 101 is NULL.
+    registerVisibilityTarget(
+      """(101L, 100L, CAST(NULL AS BIGINT), CAST(NULL AS STRING), CAST(NULL AS BIGINT)),
+         (102L, 101L, 650L,                 'sha-C',              150L)"""
+    )
+    registerVisibilityWith(
+      """('enwiki', 101L, false, true, true, '2024-01-15T10:00:00Z')"""
+    )
+
+    val rows = childDiffUpdates().collect()
+    rows.length shouldEqual 1
+    rows(0).getAs[Long]("revision_id")                        shouldEqual 102L
+    rows(0).getAs[java.lang.Long]("revision_text_bytes_diff") shouldBe null
+  }
+
+  it should "compute the diff of the child again when the parent text is shown again" in {
+    // State after MERGE 4: the size of 101 is back. The diff of 102 is still NULL.
+    registerVisibilityTarget(
+      """(101L, 100L, 500L, 'sha-A', 100L),
+         (102L, 101L, 650L, 'sha-C', CAST(NULL AS BIGINT))"""
+    )
+    registerVisibilityWith(
+      """('enwiki', 101L, true, true, true, '2024-01-15T10:00:00Z')"""
+    )
+
+    childDiffUpdates().collect()(0).getAs[Long]("revision_text_bytes_diff") shouldEqual 150L  // 650 - 500
+  }
+
+  it should "skip the child when its diff does not change" in {
+    // Only the comment of 101 is hidden. The diff of 102 stays 650 - 500.
+    registerVisibilityTarget(
+      """(101L, 100L, 500L, 'sha-A', 100L),
+         (102L, 101L, 650L, 'sha-C', 150L)"""
+    )
+    registerVisibilityWith(
+      """('enwiki', 101L, true, true, false, '2024-01-15T10:00:00Z')"""
+    )
+
+    childDiffUpdates().collect() shouldBe empty
   }
 
   // ---- User events (MERGE 7) ----
@@ -1802,6 +2075,7 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
     MWHistoryDeltaRevisionSQL.buildRevertedRevisionBackpatchMergeSQL(p)  should include ("MERGE INTO local.test_target.branch_daily_2024_01_15")
     MWHistoryDeltaRevisionSQL.buildRevisionTagsMergeSQL(p)               should include ("MERGE INTO local.test_target.branch_daily_2024_01_15")
     MWHistoryDeltaRevisionSQL.buildRevisionVisibilityMergeSQL(p)         should include ("MERGE INTO local.test_target.branch_daily_2024_01_15")
+    MWHistoryDeltaRevisionSQL.buildChildDiffMergeSQL(p)                  should include ("MERGE INTO local.test_target.branch_daily_2024_01_15")
     MWHistoryDeltaPageSQL.buildPageEventMergeSQL(p)                      should include ("MERGE INTO local.test_target.branch_daily_2024_01_15")
     MWHistoryDeltaPageSQL.buildPageDeletionBackpatchMergeSQL(p)          should include ("MERGE INTO local.test_target.branch_daily_2024_01_15")
     MWHistoryDeltaUserSQL.buildUserEventMergeSQL(p)                      should include ("MERGE INTO local.test_target.branch_daily_2024_01_15")
@@ -1823,6 +2097,7 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
     MWHistoryDeltaRevisionSQL.buildRevertedRevisionBackpatchMergeSQL(params)  should not include ".branch_"
     MWHistoryDeltaRevisionSQL.buildRevisionTagsMergeSQL(params)               should not include ".branch_"
     MWHistoryDeltaRevisionSQL.buildRevisionVisibilityMergeSQL(params)         should not include ".branch_"
+    MWHistoryDeltaRevisionSQL.buildChildDiffMergeSQL(params)                  should not include ".branch_"
     MWHistoryDeltaPageSQL.buildPageEventMergeSQL(params)                      should not include ".branch_"
     MWHistoryDeltaPageSQL.buildPageDeletionBackpatchMergeSQL(params)          should not include ".branch_"
     MWHistoryDeltaUserSQL.buildUserEventMergeSQL(params)                      should not include ".branch_"
@@ -1839,6 +2114,7 @@ class MWHistoryDeltaWriterTest extends FlatSpec with Matchers with BeforeAndAfte
       "buildRevertedRevisionBackpatchMergeSQL"      -> MWHistoryDeltaRevisionSQL.buildRevertedRevisionBackpatchMergeSQL(params),
       "buildRevisionTagsMergeSQL"                   -> MWHistoryDeltaRevisionSQL.buildRevisionTagsMergeSQL(params),
       "buildRevisionVisibilityMergeSQL"             -> MWHistoryDeltaRevisionSQL.buildRevisionVisibilityMergeSQL(params),
+      "buildChildDiffMergeSQL"                      -> MWHistoryDeltaRevisionSQL.buildChildDiffMergeSQL(params),
       "buildPageEventMergeSQL"                      -> MWHistoryDeltaPageSQL.buildPageEventMergeSQL(params),
       "buildPageDeletionBackpatchMergeSQL"          -> MWHistoryDeltaPageSQL.buildPageDeletionBackpatchMergeSQL(params),
       "buildUserEventMergeSQL"                      -> MWHistoryDeltaUserSQL.buildUserEventMergeSQL(params)

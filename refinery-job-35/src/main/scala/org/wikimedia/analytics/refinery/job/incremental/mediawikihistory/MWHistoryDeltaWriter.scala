@@ -33,8 +33,10 @@ import org.apache.spark.sql.SparkSession
  *   MERGE 2 (buildBackPatchSQL):          back-patch seed rows whose first reverter arrived today.
  *     Separate MERGE so Iceberg COW can prune by the small back-patch revision_id set.
  *   MERGE 3 (buildTagsMergeSQL):          revision_tags
- *   MERGE 4 (buildVisibilityMergeSQL):    revision_deleted_parts — no timestamp bound (visibility
+ *   MERGE 4 (buildVisibilityMergeSQL):    revision_deleted_parts, and the text size, sha1 and
+ *     diff, which are NULL while the text is hidden — no timestamp bound (visibility
  *     changes target all-time revisions; 46% are >1 year old).
+ *     MERGE 4b (buildChildDiffMergeSQL): the diff of each child of those revisions.
  *   MERGE 5 (buildPageEventMergeSQL):     page events — keyed on (wiki_id, event_meta_id).
  *   MERGE 6 (buildPageDeletionBackpatchSQL): page deletion back-patch — joins on (wiki_id, page_id),
  *     updates page_is_deleted and revision_is_deleted_by_page_deletion on revision rows.
@@ -87,13 +89,43 @@ object MWHistoryDeltaWriter {
     Seq("*", "user", "autoconfirmed", "temp", "autoextendedconfirmed")
 
   /**
+   * Implicit groups that only some wikis configure. On other wikis the same group name is
+   * an explicit group, so the filter applies per wiki.
+   *
+   * Source: wmgAutopromoteExtraGroups in operations/mediawiki-config InitialiseSettings.php.
+   * Verification of snapshot 2026-10 confirms each one: no user that the stream puts in the
+   * group is in the user_groups table. See T425734.
+   */
+  val WikiImplicitGroups: Map[String, Seq[String]] = Map(
+    "cswiki"        -> Seq("extendedconfirmed"),
+    "frwiki"        -> Seq("autopatrolled"),
+    "ruwikiversity" -> Seq("patroller")
+  )
+
+  /**
    * Returns a SQL expression that removes the implicit groups from a groups array.
    * Use it at every site that reads groups from an event stream.
    */
-  def withoutImplicitGroups(groupsExpr: String): String = {
-    val quoted = ImplicitGroups.map(g => s"'$g'").mkString(", ")
-    s"array_except($groupsExpr, array($quoted))"
+  def withoutImplicitGroups(groupsExpr: String, wikiIdExpr: String = "wiki_id"): String = {
+    def sqlArray(groups: Seq[String]) = groups.map(g => s"'$g'").mkString("array(", ", ", ")")
+    val wikiCases = WikiImplicitGroups.toSeq.sortBy(_._1)
+      .map { case (wiki, groups) => s"WHEN '$wiki' THEN ${sqlArray(ImplicitGroups ++ groups)}" }
+      .mkString(" ")
+    s"array_except($groupsExpr, CASE $wikiIdExpr $wikiCases ELSE ${sqlArray(ImplicitGroups)} END)"
   }
+
+  /**
+   * Test wikis. The page_change and user_change streams carry them, but
+   * wmf.mediawiki_history does not hold them, so the monthly merge removes their rows.
+   * Verification of snapshot 2026-10 finds 16,779 rows from these wikis only on the events
+   * side. See T425734.
+   */
+  val WikisNotInMediawikiHistory: Seq[String] =
+    Seq("test2wiki", "testcommonswiki", "testwiki", "testwikidatawiki")
+
+  /** Returns a SQL predicate that is true for a wiki that wmf.mediawiki_history holds. */
+  def isWikiInMediawikiHistory(wikiIdExpr: String = "wiki_id"): String =
+    WikisNotInMediawikiHistory.map(w => s"'$w'").mkString(s"$wikiIdExpr NOT IN (", ", ", ")")
 
   // $COVERAGE-OFF$
   def main(args: Array[String]): Unit = {
@@ -160,6 +192,11 @@ object MWHistoryDeltaWriter {
     val visibilitySql = MWHistoryDeltaRevisionSQL.buildRevisionVisibilityMergeSQL(p)
     log.info(s"Running MWHistoryDeltaWriter visibility MERGE INTO ${p.ref}:\n$visibilitySql")
     spark.sql(visibilitySql).collect()
+    // MERGE 4b: update the diff of each child of a revision whose visibility changed today.
+    // Runs after MERGE 4, so it reads the new size of the parent.
+    val childDiffSql = MWHistoryDeltaRevisionSQL.buildChildDiffMergeSQL(p)
+    log.info(s"Running MWHistoryDeltaWriter child diff MERGE INTO ${p.ref}:\n$childDiffSql")
+    spark.sql(childDiffSql).collect()
     // MERGE 5: insert/update today's page events (move, delete, undelete).
     // Keyed on (wiki_id, event_meta_id) where event_meta_id = meta.id. revision_id is NULL
     // for all page events (matches wmf.mediawiki_history convention).

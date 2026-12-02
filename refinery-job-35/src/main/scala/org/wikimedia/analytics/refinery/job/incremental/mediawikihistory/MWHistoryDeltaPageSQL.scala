@@ -1,6 +1,6 @@
 package org.wikimedia.analytics.refinery.job.incremental.mediawikihistory
 
-import org.wikimedia.analytics.refinery.job.incremental.mediawikihistory.MWHistoryDeltaWriter.{Params, withoutImplicitGroups}
+import org.wikimedia.analytics.refinery.job.incremental.mediawikihistory.MWHistoryDeltaWriter.{Params, isWikiInMediawikiHistory, withoutImplicitGroups}
 
 object MWHistoryDeltaPageSQL {
 
@@ -58,6 +58,7 @@ object MWHistoryDeltaPageSQL {
     AND month = ${p.month}
     AND day   = ${p.day}
     AND page_change_kind IN ('create', 'move', 'delete', 'undelete')
+    AND ${isWikiInMediawikiHistory()}
 ),
 
 deduplicated_page AS (

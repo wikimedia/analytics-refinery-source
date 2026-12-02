@@ -1,6 +1,6 @@
 package org.wikimedia.analytics.refinery.job.incremental.mediawikihistory
 
-import org.wikimedia.analytics.refinery.job.incremental.mediawikihistory.MWHistoryDeltaWriter.{Params, withoutImplicitGroups}
+import org.wikimedia.analytics.refinery.job.incremental.mediawikihistory.MWHistoryDeltaWriter.{Params, isWikiInMediawikiHistory, withoutImplicitGroups}
 
 object MWHistoryDeltaUserSQL {
 
@@ -55,6 +55,7 @@ raw_user_events AS (
     AND month = ${p.month}
     AND day   = ${p.day}
     AND user_change_kind IN ('create', 'rename', 'groups_change')
+    AND ${isWikiInMediawikiHistory()}
 ),
 
 deduplicated_user AS (
