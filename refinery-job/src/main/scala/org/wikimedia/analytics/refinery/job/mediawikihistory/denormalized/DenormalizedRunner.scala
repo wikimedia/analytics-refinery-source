@@ -303,9 +303,12 @@ class DenormalizedRunner(
     val userIterate = DenormalizedKeysHelper.leftOuterZip(
       DenormalizedKeysHelper.compareMediawikiEventAndStateKeys,
       MediawikiEvent.updateWithOptionalUser(statsAccumulator)) _
-    val pageIterate = DenormalizedKeysHelper.leftOuterZip(
+    // A revision that a page move created joins the state after the move. See T446895.
+    val pageIterate = DenormalizedKeysHelper.leftOuterZipPreferringNext[
+      MediawikiEventKey, MediawikiEvent, StateKey, PageState, MediawikiEvent](
       DenormalizedKeysHelper.compareMediawikiEventAndStateKeys,
-      MediawikiEvent.updateWithOptionalPage(statsAccumulator)) _
+      MediawikiEvent.updateWithOptionalPage(statsAccumulator),
+      (mwEvent, nextState) => DenormalizedKeysHelper.isAssociatedRevisionOfPageState(mwEvent._2, nextState._2)) _
 
     // User and page with previous functions setup
     val userMetricsMapperWithPrevious = DenormalizedKeysHelper.mapWithPreviouslyComputed[MediawikiEventKey, MediawikiEvent, MediawikiEvent](

@@ -5,6 +5,7 @@ import java.sql.Timestamp
 import com.holdenkarau.spark.testing.SharedSparkContext
 import org.scalatest.{FlatSpec, Matchers}
 import org.wikimedia.analytics.refinery.job.mediawikihistory.denormalized.TestHistoryEventHelpers._
+import org.wikimedia.analytics.refinery.job.mediawikihistory.page.PageState
 import org.wikimedia.analytics.refinery.job.mediawikihistory.user.UserState
 
 class TestDenormalizedKeysHelper extends FlatSpec with Matchers with SharedSparkContext {
@@ -348,5 +349,91 @@ class TestDenormalizedKeysHelper extends FlatSpec with Matchers with SharedSpark
 
   }
 
+  /**
+    * Tests for leftOuterZipPreferringNext and isAssociatedRevisionOfPageState (T446895)
+    */
+
+  "leftOuterZipPreferringNext" should "join the next right item when preferNext is true, and keep the matched one for the next left items" in {
+    val leftItems = Seq(
+      (MediawikiEventKey(PartitionKey("wiki1", 1L), t1, Some(1L)), "null-revision"),
+      (MediawikiEventKey(PartitionKey("wiki1", 1L), t2, Some(2L)), "edit")
+    ).iterator
+    val rightItems = Seq(
+      (StateKey(PartitionKey("wiki1", 1L), t0, t3), "before-move"),
+      (StateKey(PartitionKey("wiki1", 1L), t3, None), "after-move")
+    ).iterator
+
+    val result = DenormalizedKeysHelper
+      .leftOuterZipPreferringNext[MediawikiEventKey, String, StateKey, String, (String, Option[String])](
+        DenormalizedKeysHelper.compareMediawikiEventAndStateKeys,
+        (l, r) => (l._2, r.map(_._2)),
+        (l, r) => l._2 == "null-revision" && r._2 == "after-move")(leftItems, rightItems)
+      .toVector
+
+    result should contain theSameElementsInOrderAs Seq(
+      ("null-revision", Some("after-move")),
+      ("edit", Some("before-move")))
+  }
+
+  def movePageState(title: String, logParams: Option[Map[String, String]], pageId: Long = 1L) = PageState(
+    wikiDb = "wiki1",
+    pageId = Some(pageId),
+    causedByEventType = "move",
+    titleHistorical = title,
+    title = "New",
+    namespaceHistorical = 0,
+    namespaceIsContentHistorical = true,
+    namespace = 0,
+    namespaceIsContent = true,
+    isDeleted = false,
+    sourceLogParams = logParams
+  )
+
+  def revisionEvent(revId: Long, pageId: Long = 1L) = emptyMwEvent.copy(
+    wikiDb = "wiki1",
+    eventEntity = "revision",
+    pageDetails = MediawikiEventPageDetails(pageId = Some(pageId)),
+    revisionDetails = MediawikiEventRevisionDetails(revId = Some(revId))
+  )
+
+  "isAssociatedRevisionOfPageState" should "be true when the state log names the revision" in {
+    val state = movePageState("New", Some(Map("4::target" -> "New", "associated_rev_id" -> "10")))
+    DenormalizedKeysHelper.isAssociatedRevisionOfPageState(revisionEvent(10L), state) should equal(true)
+  }
+
+  it should "be false for another revision, another page, or a log without associated_rev_id" in {
+    val state = movePageState("New", Some(Map("4::target" -> "New", "associated_rev_id" -> "10")))
+    DenormalizedKeysHelper.isAssociatedRevisionOfPageState(revisionEvent(11L), state) should equal(false)
+    DenormalizedKeysHelper.isAssociatedRevisionOfPageState(revisionEvent(10L, pageId = 2L), state) should equal(false)
+    DenormalizedKeysHelper.isAssociatedRevisionOfPageState(
+      revisionEvent(10L), movePageState("New", Some(Map("4::target" -> "New")))) should equal(false)
+    DenormalizedKeysHelper.isAssociatedRevisionOfPageState(
+      revisionEvent(10L), movePageState("New", None)) should equal(false)
+    DenormalizedKeysHelper.isAssociatedRevisionOfPageState(emptyMwEvent, state) should equal(false)
+  }
+
+  "Page zip" should "give a move null revision the title after the move when the log entry is in a later second" in {
+    // Revision 10 is the null revision of the move. Its timestamp t1 is before the move log
+    // entry at t3, so by timestamp it is in the state before the move.
+    val revisions = Seq(
+      (MediawikiEventKey(PartitionKey("wiki1", 1L), t1, Some(10L)), revisionEvent(10L)),
+      (MediawikiEventKey(PartitionKey("wiki1", 1L), t2, Some(11L)), revisionEvent(11L))
+    ).iterator
+    val states = Seq(
+      (StateKey(PartitionKey("wiki1", 1L), t0, t3), movePageState("Old", None)),
+      (StateKey(PartitionKey("wiki1", 1L), t3, None),
+        movePageState("New", Some(Map("4::target" -> "New", "associated_rev_id" -> "10"))))
+    ).iterator
+
+    val result = DenormalizedKeysHelper
+      .leftOuterZipPreferringNext[MediawikiEventKey, MediawikiEvent, StateKey, PageState, MediawikiEvent](
+        DenormalizedKeysHelper.compareMediawikiEventAndStateKeys,
+        MediawikiEvent.updateWithOptionalPage(),
+        (mwEvent, nextState) => DenormalizedKeysHelper.isAssociatedRevisionOfPageState(mwEvent._2, nextState._2)
+      )(revisions, states)
+      .toVector
+
+    result.map(_.pageDetails.pageTitleHistorical) should contain theSameElementsInOrderAs Seq(Some("New"), Some("Old"))
+  }
 
 }

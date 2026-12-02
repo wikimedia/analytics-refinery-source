@@ -215,6 +215,27 @@ object DenormalizedKeysHelper extends Serializable {
   }
 
   /**
+    * True when the log entry that starts the page state names the revision of the MW Event
+    * as its associated revision (log_params associated_rev_id).
+    *
+    * A page move inserts a null revision before it writes the log entry, often in an earlier
+    * second. By timestamp, that revision falls into the state before the move. It belongs
+    * to the state that the move starts, under the new title. See T446895.
+    *
+    * @param mwEvent The MW Event (a revision)
+    * @param pageState The page state to check
+    * @return true when the revision belongs to the page state
+    */
+  def isAssociatedRevisionOfPageState(mwEvent: MediawikiEvent, pageState: PageState): Boolean =
+    mwEvent.revisionDetails.revId.isDefined &&
+      mwEvent.wikiDb == pageState.wikiDb &&
+      mwEvent.pageDetails.pageId.isDefined &&
+      mwEvent.pageDetails.pageId == pageState.pageId &&
+      pageState.sourceLogParams
+        .flatMap(_.get("associated_rev_id"))
+        .exists(_ == mwEvent.revisionDetails.revId.get.toString)
+
+  /**
     * Generate a page-centered [[MediawikiEventKey]] for a given MW Event using a fake
     * value in place of page id if invalid (see [[idOrHashNegative]]).
     *
@@ -350,9 +371,29 @@ object DenormalizedKeysHelper extends Serializable {
                                      (
                                        left: Iterator[(LK, LV)],
                                        right: Iterator[(RK, RV)]
-                                     ): Iterator[Z] = {
-    // Buffering right iterator to be able to peak into next without popping it
-    val buffRight: BufferedIterator[(RK, RV)] = right.buffered
+                                     ): Iterator[Z] =
+    leftOuterZipPreferringNext[LK, LV, RK, RV, Z](
+      keyComparator, join, (_: (LK, LV), _: (RK, RV)) => false)(left, right)
+
+  /**
+    * Same as [[leftOuterZip]], with one addition. When a left item matches a right item,
+    * and preferNext is true for the left item and the right item after it, the left item
+    * joins that next right item. The right iterator does not move, so the next left items
+    * still see the matched right item.
+    *
+    * @param preferNext Returns true when the left item belongs to the next right item
+    */
+  def leftOuterZipPreferringNext[LK, LV, RK, RV, Z](
+                                                     keyComparator: (LK, RK) => Integer,
+                                                     join: ((LK, LV), Option[(RK, RV)]) => Z,
+                                                     preferNext: ((LK, LV), (RK, RV)) => Boolean
+                                                   )
+                                                   (
+                                                     left: Iterator[(LK, LV)],
+                                                     right: Iterator[(RK, RV)]
+                                                   ): Iterator[Z] = {
+    // Two-item look-ahead on the right iterator, to see the next item without popping it
+    val buffRight = new LookAheadIterator[(RK, RV)](right)
 
     // Yielding loop over left, since we keep all of them
     for (leftItem <- left) yield {
@@ -369,8 +410,14 @@ object DenormalizedKeysHelper extends Serializable {
       // Check next right item
       if (keyComparison.isDefined) {
         // Both left and right have values -- use keyComparison to choose join
-        if (keyComparison.get == 0)
-          join(leftItem, Some(buffRight.head)) // Key equality - Join !
+        if (keyComparison.get == 0) {
+          // Key equality - Join, with the next right item if the left item belongs to it
+          val rightItem = buffRight.second match {
+            case Some(nextRightItem) if preferNext(leftItem, nextRightItem) => nextRightItem
+            case _ => buffRight.head
+          }
+          join(leftItem, Some(rightItem))
+        }
         else if (keyComparison.get < 0)
           join(leftItem, None) // left item smaller than next right item - Nothing to join with
         else
@@ -380,6 +427,21 @@ object DenormalizedKeysHelper extends Serializable {
       else
         join(leftItem, None) // No more right items to join with
     }
+  }
+
+  /**
+    * Iterator that can show its next two items without popping them.
+    */
+  class LookAheadIterator[T](underlying: Iterator[T]) {
+    private val lookAhead = scala.collection.mutable.Queue.empty[T]
+
+    private def fill(size: Int): Unit =
+      while (lookAhead.size < size && underlying.hasNext) lookAhead.enqueue(underlying.next())
+
+    def hasNext: Boolean = { fill(1); lookAhead.nonEmpty }
+    def head: T = { fill(1); lookAhead.head }
+    def second: Option[T] = { fill(2); if (lookAhead.size >= 2) Some(lookAhead(1)) else None }
+    def next(): T = { fill(1); lookAhead.dequeue() }
   }
 
 }
