@@ -1,3 +1,6 @@
+## v0.3.33
+* refinery-job: remove buggy filters from PageChangeCompletenessSlo
+
 ## v0.3.32
 * refinery-job-35: Move HdfsXMLFsImageConverter to Spark 3.5 and Iceberg
 * refinery-job: Remove MediawikiXMLDumpsConverter
