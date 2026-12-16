@@ -1,3 +1,7 @@
+## v0.3.34
+* MWHistoryDeltaWriter: match mediawiki_history on four more points
+* mediawiki_history: Give move null revisions the title after the move
+
 ## v0.3.33
 * refinery-job: remove buggy filters from PageChangeCompletenessSlo
 
